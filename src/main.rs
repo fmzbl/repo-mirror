@@ -18,8 +18,9 @@
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -284,13 +285,15 @@ fn list_repos(cfg: &Config) -> Result<Vec<Repo>, String> {
 }
 
 fn curl_get(cfg: &Config, url: &str) -> Result<String, String> {
-    let output = Command::new(&cfg.curl)
+    // The token is passed through curl's config on stdin, never argv, so it does not
+    // show up in the process list or in `systemctl status`.
+    let mut child = Command::new(&cfg.curl)
         .args([
             "-fsS",
             "--max-time",
             "60",
-            "-H",
-            &format!("Authorization: Bearer {}", cfg.token),
+            "-K",
+            "-",
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
@@ -299,8 +302,18 @@ fn curl_get(cfg: &Config, url: &str) -> Result<String, String> {
             "User-Agent: repo-mirror",
             url,
         ])
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("cannot run {}: {e}", cfg.curl))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "header = \"Authorization: Bearer {}\"", cfg.token)
+            .map_err(|e| format!("cannot write curl config: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot wait for {}: {e}", cfg.curl))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("GitHub API request failed ({}): {}", output.status, shorten(err.trim(), 400)));
